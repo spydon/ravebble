@@ -1,5 +1,7 @@
 #include <pebble.h>
 
+#include "audio.h"
+
 #define W PBL_DISPLAY_WIDTH
 #define H PBL_DISPLAY_HEIGHT
 #define CX (W / 2)
@@ -36,6 +38,7 @@
 #define PERSIST_PALETTE 2
 #define PERSIST_BPM 3
 #define PERSIST_AUTO 4
+#define PERSIST_MIC 5
 
 enum {
   MODE_PLASMA,
@@ -51,12 +54,13 @@ enum {
   MODE_TESSERACT,
   MODE_RINGS,
   MODE_SPECTRUM,
+  MODE_BPM,  // last: auto mode skips it
   MODE_COUNT
 };
 
-static const char* const MODE_NAMES[MODE_COUNT] = {"PLASMA",    "TUNNEL",    "DISCO",   "KALEIDO", "INFERNO",
-                                                   "MOIRE",     "METABALLS", "LASERS",  "VORONOI", "WARP",
-                                                   "TESSERACT", "RINGS",     "SPECTRUM"};
+static const char* const MODE_NAMES[MODE_COUNT] = {"PLASMA",    "TUNNEL",    "DISCO",    "KALEIDO", "INFERNO",
+                                                   "MOIRE",     "METABALLS", "LASERS",   "VORONOI", "WARP",
+                                                   "TESSERACT", "RINGS",     "SPECTRUM", "BPM"};
 
 typedef struct {
   uint8_t r, g, b;
@@ -139,6 +143,14 @@ static int s_palette;
 static bool s_auto = true;
 static uint32_t s_auto_since;
 static uint16_t s_bpm = 128;
+static bool s_mic_wanted = true;
+static bool s_mic_live;
+static uint16_t s_audio_bpm;   // the tracker's last tempo we applied, so a tapped tempo isn't undone
+static uint8_t s_music = 255;  // how much music the mic hears, 0..255; full when not listening
+static int s_music_x16;        // its one-second average, in 1/16
+static bool s_playing = true;
+static int s_built_music = -1;  // the s_music the palette was last built for
+static uint8_t s_kick;
 
 static time_t s_start_s;
 static uint32_t s_now;
@@ -166,7 +178,22 @@ static uint32_t now_ms(void) {
   time_t seconds;
   uint16_t millis;
   time_ms(&seconds, &millis);
-  return (uint32_t)(seconds - s_start_s) * 1000 + millis;
+  uint32_t now = (uint32_t)(seconds - s_start_s) * 1000 + millis;
+  // In the emulator time_ms() reads a whole second behind for part of every second (the
+  // milliseconds wrap before the seconds tick): put that second back, and hold through any other
+  // small step back. Bigger steps are real clock changes and pass.
+  static uint32_t s_latest;
+  int32_t back = (int32_t)(s_latest - now);
+  if (back > 0 && back < 2000) {
+    if (back >= 850 && back <= 1050) {
+      now += 1000;
+    }
+    if ((int32_t)(now - s_latest) < 0) {
+      return s_latest;
+    }
+  }
+  s_latest = now;
+  return now;
 }
 
 static bool is_drop(void) { return s_now < s_drop_until; }
@@ -181,6 +208,7 @@ static uint8_t next_random(void) {
 }
 
 static void show_overlay(const char* text) {
+  s_now = now_ms();  // some callers run before tick() has refreshed it
   strncpy(s_overlay_text, text, sizeof(s_overlay_text) - 1);
   s_overlay_text[sizeof(s_overlay_text) - 1] = '\0';
   s_overlay_until = s_now + OVERLAY_MS;
@@ -245,18 +273,24 @@ static Rgb glow_rgb(int index, Rgb low, Rgb high) {
   return mix(high, white, (index - 190) * 256 / 66);
 }
 
+static Rgb dim(Rgb color, int brightness) {
+  return (Rgb){color.r * brightness / 256, color.g * brightness / 256, color.b * brightness / 256};
+}
+
 static void build_palette(void) {
+  // Without music the colors fade to 30%, so music starting is obvious.
+  int brightness = 77 + 179 * s_music / 255;
   Rgb low = brighten(palette_rgb(48));
   Rgb high = brighten(palette_rgb(176));
   for (int i = 0; i < 256; i++) {
-    Rgb color = palette_rgb(i);
-    Rgb glow = glow_rgb(i, low, high);
+    Rgb color = dim(palette_rgb(i), brightness);
+    Rgb glow = dim(glow_rgb(i, low, high), brightness);
     for (int d = 0; d < 16; d++) {
       int threshold = BAYER[d] * 16 + 8;
       s_dither[d][i] = pack_color(color.r, color.g, color.b, threshold);
       s_glow[d][i] = pack_color(glow.r, glow.g, glow.b, threshold);
     }
-    Rgb bright = brighten(color);
+    Rgb bright = dim(brighten(palette_rgb(i)), brightness);
     s_bright[i] = pack_color(bright.r, bright.g, bright.b, 128);
   }
 }
@@ -348,6 +382,9 @@ static void set_palette(int palette) {
 }
 
 static void on_beat(void) {
+  if (!s_playing) {
+    return;  // no beat effects or auto switching in silence
+  }
   s_beats_total++;
   spawn_ring();
   s_lit_seed = next_random() % NUM_SEEDS;
@@ -355,13 +392,19 @@ static void on_beat(void) {
   if (!s_auto) {
     return;
   }
-  if (s_now - s_auto_since >= AUTO_INTERVAL_MS) {
+  // Auto mode stays on the BPM counter once chosen, and never cycles onto it.
+  if (s_mode != MODE_BPM && s_now - s_auto_since >= AUTO_INTERVAL_MS) {
     set_palette(s_palette + 1);
-    set_mode(s_mode + 1);
+    set_mode(s_mode + 1 == MODE_BPM ? 0 : s_mode + 1);
   }
 }
 
 static void update_beat(void) {
+  if ((int32_t)(s_now - s_beat_origin) < 0) {
+    // The clock stepped back past the origin: restart the beat here rather than underflow.
+    s_beat_origin = s_now;
+    s_last_beat = 0;
+  }
   uint32_t elapsed = s_now - s_beat_origin;
   uint64_t position = (uint64_t)elapsed * s_bpm * 256 / 60000;
   uint32_t beat = (uint32_t)(position >> 8);
@@ -372,7 +415,11 @@ static void update_beat(void) {
   } else {
     s_pulse = s_sin[(uint8_t)((s_phase - attack) * 128 / (255 - attack) + 64)];
   }
-  if (beat != s_last_beat) {
+  if (s_mic_live) {
+    s_pulse = s_playing ? MAX(s_kick, s_pulse * audio_level() / 255) : 0;
+  }
+  // Forward only: a nudge of the beat origin must not replay a beat.
+  if (beat > s_last_beat) {
     s_last_beat = beat;
     on_beat();
   }
@@ -424,7 +471,7 @@ static void update_spectrum(void) {
     int base = (s_sin[(uint8_t)(i * 37 + motion(5))] + s_sin[(uint8_t)(i * 11 - motion(7))]) >> 2;
     int weight = NUM_BARS - i;
     int target = base * (40 + 2 * weight) / 88 + s_pulse * weight / NUM_BARS * 2 / 3;
-    target = MIN(255, target);
+    target = !s_mic_live ? MIN(255, target) : s_playing ? audio_bands()[i] : 0;
     s_bars[i] = target > s_bars[i] ? target : MAX(target, s_bars[i] - decay);
     s_peaks[i] = s_bars[i] > s_peaks[i] ? s_bars[i] : MAX(s_bars[i], s_peaks[i] - fall);
   }
@@ -459,8 +506,10 @@ static void tick(void* context) {
   uint32_t elapsed = s_now - s_last_tick;
   s_frame_ms = elapsed > 100 ? 100 : elapsed;
   s_last_tick = s_now;
+  s_kick = MAX(0, (int)s_kick - per_frame(20));
   update_beat();
-  int32_t target = 23 * 16 * s_bpm / 128 * (is_drop() ? 2 : 1);
+  // Motion slows to ~10% without music.
+  int32_t target = 23 * 16 * s_bpm / 128 * (is_drop() ? 2 : 1) * (26 + 230 * s_music / 255) / 256;
   if (s_speed == 0) {
     s_speed = target;
   }
@@ -954,7 +1003,7 @@ static void draw_rings(GContext* ctx) {
   draw_polygon(ctx, 6, radius / 2 + 10, motion(300));
 
   const int dots = 24;
-  int lead = (s_last_beat * 8 + s_phase / 32) % dots;
+  int lead = (s_beats_total * 8 + (s_playing ? s_phase / 32 : 0)) % dots;  // still in silence
   for (int i = 0; i < dots; i++) {
     int distance = (lead - i + dots) % dots;
     if (distance > 4) {
@@ -974,7 +1023,7 @@ static void draw_disco(GContext* ctx) {
     int32_t angle = -motion(60) + i * TRIG_MAX_ANGLE / spots + (i & 1) * 1000;
     int distance = 100 + (i * 37) % 28;
     graphics_context_set_fill_color(ctx, bright_color(i * 13 + s_shift));
-    graphics_fill_circle(ctx, polar(center, angle, distance), 2 + ((i + s_last_beat) & 1) + (s_pulse >> 7));
+    graphics_fill_circle(ctx, polar(center, angle, distance), 2 + ((i + s_beats_total) & 1) + (s_pulse >> 7));
   }
   graphics_context_set_stroke_color(ctx, GColorLightGray);
   draw_thick_line(ctx, GPoint(CX, 0), GPoint(CX, CY - BALL_RADIUS), 2);
@@ -1076,6 +1125,29 @@ static void draw_spectrum(GContext* ctx) {
   frame_end(ctx);
 }
 
+// The tempo in big digits, a ring that kicks on every beat, the four beats of the bar, and what
+// the tempo comes from.
+static void draw_bpm(GContext* ctx) {
+  fill_black(ctx);
+  const GPoint center = GPoint(CX, CY);
+  graphics_context_set_stroke_color(ctx, bright_color(s_shift));
+  graphics_context_set_stroke_width(ctx, 3);
+  graphics_draw_circle(ctx, center, RADIUS * 3 / 4 + (s_pulse >> 4));
+  for (int i = 0; i < 4; i++) {
+    bool current = s_playing && (int)(s_beats_total % 4) == i;
+    graphics_context_set_fill_color(ctx, current ? GColorWhite : bright_color(s_shift + 64));
+    graphics_fill_circle(ctx, GPoint(CX - 39 + i * 26, CY + 40), current ? 7 : 4);
+  }
+  static char digits[8];
+  snprintf(digits, sizeof(digits), "%d", s_bpm);
+  graphics_context_set_text_color(ctx, s_playing ? GColorWhite : bright_color(s_shift));
+  graphics_draw_text(ctx, digits, fonts_get_system_font(FONT_KEY_LECO_60_NUMBERS_AM_PM), GRect(0, CY - 48, W, 64),
+                     GTextOverflowModeFill, GTextAlignmentCenter, NULL);
+  const char* source = !s_mic_live ? "TAP TEMPO" : !s_playing ? "NO MUSIC" : s_audio_bpm ? "LISTENING" : "FINDING BEAT";
+  graphics_draw_text(ctx, source, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD), GRect(0, CY - 72, W, 24),
+                     GTextOverflowModeFill, GTextAlignmentCenter, NULL);
+}
+
 static void draw_waves(GContext* ctx) {
   for (int i = 0; i < NUM_WAVES; i++) {
     Wave* wave = &s_waves[i];
@@ -1109,7 +1181,7 @@ static bool strobe_active(void) { return is_drop() && (s_phase < 24 || (s_phase 
 static void canvas_render(GContext* ctx) {
   graphics_context_set_antialiased(ctx, false);
   if (strobe_active()) {
-    graphics_context_set_fill_color(ctx, (s_last_beat & 1) ? GColorWhite : bright_color(s_t));
+    graphics_context_set_fill_color(ctx, (s_beats_total & 1) ? GColorWhite : bright_color(s_t));
     graphics_fill_rect(ctx, GRect(0, 0, W, H), 0, GCornerNone);
     draw_overlay(ctx);
     return;
@@ -1155,6 +1227,9 @@ static void canvas_render(GContext* ctx) {
       break;
     case MODE_SPECTRUM:
       draw_spectrum(ctx);
+      break;
+    case MODE_BPM:
+      draw_bpm(ctx);
       break;
   }
   draw_waves(ctx);
@@ -1203,6 +1278,108 @@ static void accel_tap_handler(AccelAxisType axis, int32_t direction) {
   vibes_short_pulse();
 }
 
+// Change the tempo keeping the beat phase from the last update_beat(), so nothing jumps.
+static void set_tempo(uint16_t bpm) {
+  s_bpm = bpm;
+  s_beat_origin = s_now - (uint32_t)((uint64_t)s_phase * 60000 / s_bpm / 256);
+  s_last_beat = 0;
+}
+
+static void set_music(int music) {
+  s_music = (uint8_t)music;
+  // Hysteresis: starts above 96, stops below 24.
+  // Hysteresis on the one-second average. Measured on a Pebble Time 2: room sounds average up to
+  // ~170 for a second, music holds 210-254.
+  if (!s_playing && s_music > 150) {
+    s_playing = true;
+    // Make the start unmistakable: a flash, a shockwave and two beats of drop.
+    s_drop_until = MAX(s_drop_until, s_now + 2 * 60000 / s_bpm);
+    spawn_wave(CX, CY);
+  } else if (s_playing && s_music < 48) {
+    s_playing = false;
+  }
+  // Rebuilding the palette is costly: only on a big change, and to land exactly on dark or full.
+  if (s_built_music < 0 || ABS((int)s_music - s_built_music) >= 32 ||
+      ((s_music == 0 || s_music == 255) && s_music != s_built_music)) {
+    s_built_music = s_music;
+    build_palette();
+  }
+}
+
+// Not listening: visuals run at full strength on the beat clock, as before the microphone.
+static void mic_gone(void) {
+  s_mic_live = false;
+  s_playing = true;
+  set_music(255);
+}
+
+static void mic_data(const int16_t* samples, size_t count, void* context) {
+  s_now = now_ms();
+  // Kicks and tempo only count while music plays: room sounds make onsets too.
+  if (audio_process(samples, count, s_now) && s_playing && (int32_t)(s_now - s_beat_origin) >= 0) {
+    s_kick = 255;
+    // Pull the beat clock a quarter of the way to onsets near a beat; offbeats are left alone.
+    // Same phase formula as update_beat(), so the two never drift apart.
+    uint8_t phase = (uint8_t)((uint64_t)(s_now - s_beat_origin) * s_bpm * 256 / 60000);
+    if (phase < 64) {
+      s_beat_origin += (uint32_t)phase * 60000 / s_bpm / 256 / 4;
+    } else if (phase >= 192) {
+      s_beat_origin -= (uint32_t)(256 - phase) * 60000 / s_bpm / 256 / 4;
+    }
+  }
+  // Music presence: the loudness averaged over about a second (time constant 32 frames), so a
+  // door, a voice or a clap doesn't count as music the way a steady song does.
+  int music_target = audio_level() * 16;
+  s_music_x16 += (music_target - s_music_x16 + (music_target > s_music_x16 ? 31 : -31)) / 32;
+  set_music(s_music_x16 / 16);
+  uint16_t bpm = audio_bpm();
+  if (s_playing && bpm >= 60 && bpm <= 200 && bpm != s_audio_bpm) {
+    s_audio_bpm = bpm;
+    update_beat();
+    set_tempo(bpm);
+  }
+}
+
+static void mic_stopped(MicCaptureStopReason reason, void* context) {
+  mic_gone();
+  if (reason == MicCaptureStopReasonPermissionRevoked) {
+    show_overlay("MIC DENIED");
+  }
+}
+
+static void start_mic(void) {
+  if (!s_mic_wanted || mic_capture_is_active()) {
+    return;
+  }
+  MicCaptureStartResult result =
+      mic_capture_start((MicCaptureHandlers){.data = mic_data, .stopped = mic_stopped}, NULL);
+  s_mic_live = result == MicCaptureStartOk;
+  if (s_mic_live) {
+    audio_reset();
+    s_audio_bpm = 0;
+    s_playing = false;
+    s_music_x16 = 0;
+    set_music(0);
+  } else if (result == MicCaptureStartErrPermissionDenied) {
+    show_overlay("ALLOW MIC");
+  }
+}
+
+// Stop listening as soon as something covers the app; start again once it's fully back, after
+// whatever took focus (e.g. dictation) has let go of the microphone.
+static void will_focus(bool in_focus) {
+  if (!in_focus) {
+    mic_capture_stop();
+    mic_gone();
+  }
+}
+
+static void did_focus(bool in_focus) {
+  if (in_focus) {
+    start_mic();
+  }
+}
+
 static void up_click(ClickRecognizerRef recognizer, void* context) { set_mode(s_mode - 1); }
 
 static void down_click(ClickRecognizerRef recognizer, void* context) { set_mode(s_mode + 1); }
@@ -1218,11 +1395,28 @@ static void select_long_click(ClickRecognizerRef recognizer, void* context) {
   show_overlay(s_auto ? "AUTO ON" : "AUTO OFF");
 }
 
+static void down_long_click(ClickRecognizerRef recognizer, void* context) {
+  s_mic_wanted = !s_mic_wanted;
+  if (s_mic_wanted) {
+    start_mic();
+    if (s_mic_live) {
+      show_overlay("MIC ON");
+    } else if (strcmp(s_overlay_text, "ALLOW MIC") != 0) {
+      show_overlay("NO MIC");
+    }
+  } else {
+    mic_capture_stop();
+    mic_gone();
+    show_overlay("MIC OFF");
+  }
+}
+
 static void click_config_provider(void* context) {
   window_single_click_subscribe(BUTTON_ID_UP, up_click);
   window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
   window_long_click_subscribe(BUTTON_ID_SELECT, 500, select_long_click, NULL);
+  window_long_click_subscribe(BUTTON_ID_DOWN, 500, down_long_click, NULL);
 }
 
 static void window_load(Window* window) {
@@ -1247,6 +1441,9 @@ static void load_settings(void) {
   if (persist_exists(PERSIST_AUTO)) {
     s_auto = persist_read_bool(PERSIST_AUTO);
   }
+  if (persist_exists(PERSIST_MIC)) {
+    s_mic_wanted = persist_read_bool(PERSIST_MIC);
+  }
   if (s_bpm < 60 || s_bpm > 200) {
     s_bpm = 128;
   }
@@ -1257,6 +1454,7 @@ static void save_settings(void) {
   persist_write_int(PERSIST_PALETTE, s_palette);
   persist_write_int(PERSIST_BPM, s_bpm);
   persist_write_bool(PERSIST_AUTO, s_auto);
+  persist_write_bool(PERSIST_MIC, s_mic_wanted);
 }
 
 static void init(void) {
@@ -1264,6 +1462,7 @@ static void init(void) {
   srand(time(NULL));
   load_settings();
   build_tables();
+  audio_init();
   build_palette();
   enter_mode();
   for (int i = 0; i < NUM_STARS; i++) {
@@ -1288,10 +1487,14 @@ static void init(void) {
   s_last_tick = s_now;
   show_overlay(MODE_NAMES[s_mode]);
   s_timer = app_timer_register(FRAME_MS, tick, NULL);
+  app_focus_service_subscribe_handlers((AppFocusHandlers){.will_focus = will_focus, .did_focus = did_focus});
+  start_mic();
 }
 
 static void deinit(void) {
   app_timer_cancel(s_timer);
+  mic_capture_stop();
+  app_focus_service_unsubscribe();
   touch_service_unsubscribe();
   accel_tap_service_unsubscribe();
   light_enable(false);

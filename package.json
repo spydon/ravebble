@@ -1,7 +1,7 @@
 {
   "name": "ravebble",
   "author": "spydon",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "keywords": ["pebble-app"],
   "private": true,
   "dependencies": {},
@@ -11,6 +11,7 @@
     "sdkVersion": "3",
     "enableMultiJS": false,
     "targetPlatforms": ["emery", "gabbro"],
+    "usesPermissions": ["WatchMicrophone"],
     "watchapp": {
       "watchface": false
     },
