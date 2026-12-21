@@ -53,15 +53,11 @@ Ravebble listens to the music around you through the watch microphone, on the wa
 - finds the tempo by itself and locks the beat to the kicks, so every visualization moves in time with the music
 - makes the beat pulse follow the loudness, so quiet parts are calm and drops hit hard
 - shows the real frequency spectrum in Spectrum, bass at the top
-- goes quiet when there is no music: colors fade to 30%, motion slows to a tenth and beat effects stop. Music counts once it has been loud for about a second, so a voice or a clap doesn't wake it. When music starts it flashes, sends out a shockwave and strobes for two beats, so you can see it caught on
+- goes quiet when there is no music: colors fade to 30%, motion slows to a tenth and beat effects stop. Music counts once it has been loud for about a second, so a voice or a clap doesn't wake it. When music starts it sends out a shockwave, so you can see it caught on
 
 How it works: a 256-point FFT every 20 ms gives 24 log-spaced bands with automatic gain. Whether there is sound at all comes from the power of the whole spectrum against its own noise floor (it falls fast in pauses and rises 3 dB a minute, so a song is never learned as noise); summed over the whole spectrum the mic's self-noise barely fluctuates, unlike any single band. Onsets come from spectral flux (the rise of each band over its recent level, bass counted double) against an adaptive threshold. The tempo is the strongest period in the autocorrelation of the onset strength over the last 4 seconds, with a comb and a prior around 128 BPM against octave errors. Through a speaker with little bass the snare on 2 and 4 makes half time look strongest, so it takes the faster octave (up to 176 BPM) when that is at least half as strong, and it keeps the current tempo through short fills; the beat clock then nudges its phase toward onsets near a beat.
 
 The first time, allow the microphone on the app's page in the Pebble phone app. Until then the app shows `ALLOW MIC` and runs on its own beat clock, as it does with the microphone off. Hold Down to turn the microphone off or on; tap tempo still works either way.
-
-### Shake
-
-Flick or shake your wrist to trigger a **drop**: 8 beats of strobe, double speed and thicker beams, with a short vibration.
 
 ### Auto mode
 

@@ -23,7 +23,6 @@
 #define NUM_RINGS 8
 #define MAX_TAPS 5
 #define OVERLAY_MS 1500
-#define DROP_BEATS 8
 #define AUTO_INTERVAL_MS 15000
 
 #define BALL_RADIUS 92
@@ -165,7 +164,6 @@ static uint32_t s_time_fine;
 static uint32_t s_speed;
 static uint32_t s_last_tick;
 static uint32_t s_frame_ms = FRAME_MS;
-static uint32_t s_drop_until;
 static uint32_t s_last_drag_wave;
 
 static uint32_t s_taps[MAX_TAPS];
@@ -195,8 +193,6 @@ static uint32_t now_ms(void) {
   s_latest = now;
   return now;
 }
-
-static bool is_drop(void) { return s_now < s_drop_until; }
 
 static GColor bright_color(uint8_t index) { return (GColor){.argb = s_bright[index]}; }
 
@@ -456,7 +452,7 @@ static void update_fire(void) {
       out[a] = value < 0 ? 0 : value;
     }
   }
-  int base = 120 + (s_pulse >> 1) + (is_drop() ? 60 : 0);
+  int base = 120 + (s_pulse >> 1);
   for (int a = 0; a < FIRE_ANGLES; a++) {
     int tongue = s_sin[(uint8_t)(a * 6 + motion(4))] >> 2;
     int value = base + tongue + (next_random() >> 2);
@@ -509,7 +505,7 @@ static void tick(void* context) {
   s_kick = MAX(0, (int)s_kick - per_frame(20));
   update_beat();
   // Motion slows to ~10% without music.
-  int32_t target = 23 * 16 * s_bpm / 128 * (is_drop() ? 2 : 1) * (26 + 230 * s_music / 255) / 256;
+  int32_t target = 23 * 16 * s_bpm / 128 * (26 + 230 * s_music / 255) / 256;
   if (s_speed == 0) {
     s_speed = target;
   }
@@ -922,7 +918,7 @@ static void draw_lasers(GContext* ctx) {
                             PBL_IF_ROUND_ELSE(GPoint(CX, CY - 115), GPoint(CX, 12))};
   const int beams = 5;
   int32_t fan = TRIG_MAX_ANGLE / 28 + (s_pulse * TRIG_MAX_ANGLE / 6000);
-  int width = 1 + (s_pulse >> 6) + (is_drop() ? 2 : 0);
+  int width = 1 + (s_pulse >> 6);
   if (!frame_begin(ctx)) {
     return;
   }
@@ -952,7 +948,7 @@ static void draw_warp(GContext* ctx) {
   int32_t twist = sin_lookup(motion(20)) * (TRIG_MAX_ANGLE / 16) / TRIG_MAX_RATIO;
   int32_t c = cos_lookup(twist);
   int32_t s = sin_lookup(twist);
-  int tail = 60 + s_pulse / 2 + (is_drop() ? 160 : 0);
+  int tail = 60 + s_pulse / 2;
   for (int i = 0; i < NUM_STARS; i++) {
     Star* star = &s_stars[i];
     GPoint head = project_star(star, star->z, c, s);
@@ -1176,17 +1172,8 @@ static void draw_overlay(GContext* ctx) {
                      GTextAlignmentCenter, NULL);
 }
 
-static bool strobe_active(void) { return is_drop() && (s_phase < 24 || (s_phase >= 128 && s_phase < 152)); }
-
 static void canvas_render(GContext* ctx) {
   graphics_context_set_antialiased(ctx, false);
-  if (strobe_active()) {
-    graphics_context_set_fill_color(ctx, (s_beats_total & 1) ? GColorWhite : bright_color(s_t));
-    graphics_fill_rect(ctx, GRect(0, 0, W, H), 0, GCornerNone);
-    draw_overlay(ctx);
-    return;
-  }
-
   prepare_pixel_frame();
   switch (s_mode) {
     case MODE_PLASMA:
@@ -1271,13 +1258,6 @@ static void touch_handler(const TouchEvent* event, void* context) {
   }
 }
 
-static void accel_tap_handler(AccelAxisType axis, int32_t direction) {
-  s_now = now_ms();
-  s_drop_until = s_now + DROP_BEATS * 60000 / s_bpm;
-  show_overlay("DROP!");
-  vibes_short_pulse();
-}
-
 // Change the tempo keeping the beat phase from the last update_beat(), so nothing jumps.
 static void set_tempo(uint16_t bpm) {
   s_bpm = bpm;
@@ -1292,8 +1272,7 @@ static void set_music(int music) {
   // ~170 for a second, music holds 210-254.
   if (!s_playing && s_music > 150) {
     s_playing = true;
-    // Make the start unmistakable: a flash, a shockwave and two beats of drop.
-    s_drop_until = MAX(s_drop_until, s_now + 2 * 60000 / s_bpm);
+    // Make the start unmistakable with a shockwave.
     spawn_wave(CX, CY);
   } else if (s_playing && s_music < 48) {
     s_playing = false;
@@ -1479,7 +1458,6 @@ static void init(void) {
   window_stack_push(s_window, true);
 
   touch_service_subscribe(touch_handler, NULL);
-  accel_tap_service_subscribe(accel_tap_handler);
   light_enable(true);
 
   s_now = now_ms();
@@ -1496,7 +1474,6 @@ static void deinit(void) {
   mic_capture_stop();
   app_focus_service_unsubscribe();
   touch_service_unsubscribe();
-  accel_tap_service_unsubscribe();
   light_enable(false);
   save_settings();
   window_destroy(s_window);

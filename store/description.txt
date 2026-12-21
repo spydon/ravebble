@@ -1,5 +1,5 @@
 Generative rave visuals for your wrist. Thirteen beat-synced visualizations made for color screens: a spinning disco ball, a fire portal, a 4D tesseract, metaballs, a kaleidoscope, a radial equalizer, laser fans, a warp starfield and more.
 
-Tap the screen along to the music to lock the visuals to its tempo. Shake your wrist for a drop with strobes and double speed. Up and Down switch visualizations, Select changes the color palette, and holding Select toggles auto mode, which cycles through everything on the beat.
+Tap the screen along to the music to lock the visuals to its tempo. Up and Down switch visualizations, Select changes the color palette, and holding Select toggles auto mode, which cycles through everything on the beat.
 
 Open source: https://github.com/spydon/ravebble
